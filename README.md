@@ -1,3 +1,5 @@
+> Part of [**app-pixels.com**](https://www.app-pixels.com) — browse + flash this app at [`/apps/dice`](https://www.app-pixels.com/apps/dice).
+
 # dice
 
 **Dice** · v1.0.0
