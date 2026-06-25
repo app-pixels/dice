@@ -9,12 +9,14 @@
  * configuration renders the picked token on a tile.
  *
  * Controls:
- *   Shake / BOOT short – roll
- *   BOOT long  (≥800ms) – open / close the pool config screen
- *   PWR  short          – (idle, pass-through)
+ *   Shake / BOOT short – roll all dice
+ *   PWR  short          – change number of dice (1..6, split-screen grid)
+ *   BOOT long  (≥800ms) – open the pool config screen
+ *
+ * Every die rolls independently from the same shared pool.
  *
  * Config: 11×11 grid covering 0..100 plus 10 symbols. Tap a cell to toggle.
- * Preset buttons cover common selections. Long-press BOOT exits and saves.
+ * Preset buttons cover common selections. Short BOOT goes back (saves).
  *
  * Tokens (also the format for setup.txt and the NVS string):
  *   numbers 0..100, plus symbols ?, !, +, -, *, star, heart, club, diamond, spade
@@ -44,6 +46,7 @@ extern Arduino_Canvas *g_canvas;
 #define SHAKE_THRESH   2.2f
 #define SHAKE_COOLDOWN 1500
 #define BOOT_LONG_MS   800
+#define MAX_DICE       6
 
 // ── Token IDs (also the cell index in the config grid) ───────────────────────
 #define N_TOKENS        111   // 0..100 numbers + 10 symbols (101..110)
@@ -75,7 +78,8 @@ static TouchDrvFT6X36   touch;
 static Preferences      s_prefs;
 
 static bool      s_pool[N_TOKENS] = {0};
-static int       s_lastResult = 1;
+static int       s_results[MAX_DICE] = {1,1,1,1,1,1};
+static int       s_numDice    = 1;
 static bool      s_rolling    = false;
 static uint8_t   s_animStep   = 0;
 static uint32_t  s_animStart  = 0;
@@ -182,6 +186,20 @@ static void loadPool() {
     }
 }
 
+static void saveNumDice() {
+    s_prefs.begin("dice", false);
+    s_prefs.putInt("num", s_numDice);
+    s_prefs.end();
+}
+
+static void loadNumDice() {
+    s_prefs.begin("dice", true);
+    s_numDice = s_prefs.getInt("num", 1);
+    s_prefs.end();
+    if (s_numDice < 1)        s_numDice = 1;
+    if (s_numDice > MAX_DICE)  s_numDice = MAX_DICE;
+}
+
 static int countActive() {
     int n = 0;
     for (int i = 0; i < N_TOKENS; i++) if (s_pool[i]) n++;
@@ -278,14 +296,41 @@ static void drawPipDots(int face, int16_t cx, int16_t cy, int16_t spread,
     }
 }
 
+// Grid placement for die i of n. n==1 → big centred die (unchanged classic
+// look); n>1 → 2-column grid, a lone die in an odd last row is centred. Right
+// edge is left clear for the vertical BOOT/PWR pills.
+static void diceCellGeom(int i, int n, int16_t &cx, int16_t &cy, int16_t &R) {
+    if (n <= 1) { cx = LCD_WIDTH / 2; cy = LCD_HEIGHT / 2 - 10; R = 100; return; }
+    const int16_t areaX = 8, areaY = 20;
+    const int16_t areaW = LCD_WIDTH - 40;       // reserve right margin for pills
+    const int16_t areaH = LCD_HEIGHT - 64;      // reserve bottom for the indicator
+    const int cols = 2;
+    int rows = (n + 1) / 2;
+    int row  = i / cols;
+    int col  = i % cols;
+    int lastRowItems = n - cols * (rows - 1);
+    int16_t cellW = areaW / cols;
+    int16_t cellH = areaH / rows;
+    if (row == rows - 1 && lastRowItems == 1) cx = areaX + areaW / 2;
+    else                                      cx = areaX + col * cellW + cellW / 2;
+    cy = areaY + row * cellH + cellH / 2;
+    R  = (int16_t)((cellW < cellH ? cellW : cellH) / 2 - 6);
+}
+
+static int heroForR(int16_t R) {
+    if (R >= 90) return 9;
+    if (R >= 60) return 6;
+    if (R >= 40) return 4;
+    return 2;
+}
+
 // ── Roll-screen rendering ───────────────────────────────────────────────────
 static void drawRoll() {
     canvas->fillScreen(0x0000);
-    int16_t cx = LCD_WIDTH / 2;
-    int16_t cy = LCD_HEIGHT / 2 - 10;
 
     int active = countActive();
     if (active == 0) {
+        int16_t cy = LCD_HEIGHT / 2 - 10;
         canvas->setTextSize(2);
         canvas->setTextColor(0xF800);
         const char *msg = "Empty pool";
@@ -297,35 +342,46 @@ static void drawRoll() {
         tw = (int16_t)(strlen(hint) * 12);
         canvas->setCursor((LCD_WIDTH - tw) / 2, cy + 30);
         canvas->print(hint);
-    } else if (isStandardDice()) {
-        int face = (s_lastResult >= 1 && s_lastResult <= 6) ? s_lastResult : 1;
-        if (s_rolling) {
-            int16_t ox = (int16_t)((esp_random() % 9) - 4);
-            int16_t oy = (int16_t)((esp_random() % 9) - 4);
-            drawPipDots(face, cx + ox, cy + oy, 70, 0x7BEF, 28);
-        } else {
-            drawPipDots(face, cx, cy, 70, 0xFFFF, 30);
-        }
     } else {
-        // Token — drawn on the black background, with a small jitter while rolling
-        uint16_t fg = s_rolling ? 0x7BEF : 0xFFFF;
-        int16_t ox = 0, oy = 0;
-        if (s_rolling) {
-            ox = (int16_t)((esp_random() % 9) - 4);
-            oy = (int16_t)((esp_random() % 9) - 4);
+        bool std = isStandardDice();
+        int n = s_numDice;
+        for (int i = 0; i < n; i++) {
+            int16_t cx, cy, R;
+            diceCellGeom(i, n, cx, cy, R);
+            int16_t ox = 0, oy = 0;
+            if (s_rolling) { ox = (int16_t)((esp_random() % 7) - 3);
+                             oy = (int16_t)((esp_random() % 7) - 3); }
+            uint16_t fg = s_rolling ? 0x7BEF : 0xFFFF;
+            if (std) {
+                int face = (s_results[i] >= 1 && s_results[i] <= 6) ? s_results[i] : 1;
+                int16_t spread, dotR;
+                if (n > 1) {
+                    // Multi-die: visible body outline + pips pulled inward so
+                    // they keep a margin to the border.
+                    canvas->drawRoundRect(cx - R, cy - R, 2 * R, 2 * R, R / 4, 0x7BEF);
+                    spread = (int16_t)(R * 0.5f);
+                    dotR   = (int16_t)(R * 0.2f);
+                } else {
+                    spread = (int16_t)(R * 0.7f);   // classic single-die look
+                    dotR   = (int16_t)(R * 0.3f);
+                }
+                drawPipDots(face, cx + ox, cy + oy, spread, fg, dotR);
+            } else {
+                drawToken(s_results[i], cx + ox, cy + oy, fg, heroForR(R));
+            }
         }
-        drawToken(s_lastResult, cx + ox, cy + oy, fg, 9);
-        // Pool size hint at bottom
+        // Dice-count indicator
         canvas->setTextSize(1);
         canvas->setTextColor(0x4208);
-        char hint[24];
-        snprintf(hint, sizeof(hint), "pool: %d items", active);
-        int16_t tw = (int16_t)(strlen(hint) * 6);
-        canvas->setCursor((LCD_WIDTH - tw) / 2, cy + 150);
-        canvas->print(hint);
+        char ind[16];
+        snprintf(ind, sizeof(ind), "%d dice", n);
+        int16_t tw = (int16_t)(strlen(ind) * 6);
+        canvas->setCursor((LCD_WIDTH - tw) / 2, LCD_HEIGHT - 28);
+        canvas->print(ind);
     }
 
     draw_pill_label(canvas, 0, 0, "roll");
+    draw_pill_label(canvas, 0, 1, "dice");
 
     draw_battery_g(canvas, LCD_WIDTH, LCD_HEIGHT);
     draw_watermark_g(canvas, LCD_WIDTH, LCD_HEIGHT);
@@ -420,7 +476,7 @@ static void drawConfig() {
     // Footer
     int active = countActive();
     char foot[40];
-    snprintf(foot, sizeof(foot), "%d selected — long BOOT to exit", active);
+    snprintf(foot, sizeof(foot), "%d selected — BOOT to go back", active);
     canvas->setTextSize(1);
     canvas->setTextColor(0x7BEF);
     int16_t fw = (int16_t)(strlen(foot) * 6);
@@ -478,7 +534,7 @@ static void exitConfig() {
 }
 
 // ── App entry ────────────────────────────────────────────────────────────────
-void app_dice_setup(Arduino_SH8601 *gfx) {
+void app_dice_setup(Arduino_OLED *gfx) {
     (void)gfx;
     canvas = g_canvas;
 
@@ -500,7 +556,8 @@ void app_dice_setup(Arduino_SH8601 *gfx) {
         USBSerial.println("FT6X36 init failed");
 
     loadPool();
-    s_lastResult = 1;
+    loadNumDice();
+    for (int i = 0; i < MAX_DICE; i++) s_results[i] = 1;
     s_rolling    = false;
     s_bootWas    = false;
     s_bootDownAt = 0;
@@ -520,21 +577,24 @@ void app_dice_loop() {
     common_tick();
     uint32_t now = millis();
 
-    // ── BOOT button (short = roll / no-op in config; long = mode toggle) ───
+    // ── BOOT button: short = roll (or "back" in config); long = open config ─
     bool boot = (digitalRead(BOOT_BTN) == LOW);
     if (boot && !s_bootWas) {
         s_bootDownAt = now;
         s_bootLongFired = false;
     }
-    if (boot && !s_bootLongFired && (now - s_bootDownAt) >= BOOT_LONG_MS) {
+    // Long-press only opens config, and only from the roll screen.
+    if (boot && !s_bootLongFired && !s_inConfig
+        && (now - s_bootDownAt) >= BOOT_LONG_MS) {
         s_bootLongFired = true;
         common_activity();
-        if (s_inConfig) exitConfig();
-        else            enterConfig();
+        enterConfig();
     }
     if (!boot && s_bootWas) {
-        if (!s_bootLongFired && !s_inConfig && !s_rolling) {
-            startRoll();
+        if (!s_bootLongFired) {
+            common_activity();
+            if (s_inConfig)      exitConfig();   // short press = back
+            else if (!s_rolling) startRoll();    // short press = roll
         }
         s_bootDownAt = 0;
     }
@@ -576,27 +636,38 @@ void app_dice_loop() {
         }
     }
 
-    // ── Roll animation (~2 s) ───────────────────────────────────────────────
+    // ── Roll animation (~2 s) — every die rolls independently ───────────────
     if (s_rolling) {
         uint32_t elapsed = now - s_animStart;
         if (elapsed < 2000) {
             if (elapsed / 100 > s_animStep) {
                 s_animStep++;
-                int p = pickFromPool();
-                if (p >= 0) s_lastResult = p;
+                for (int i = 0; i < s_numDice; i++) {
+                    int p = pickFromPool();
+                    if (p >= 0) s_results[i] = p;
+                }
                 drawRoll();
             }
         } else {
-            int p = pickFromPool();
-            if (p >= 0) s_lastResult = p;
+            for (int i = 0; i < s_numDice; i++) {
+                int p = pickFromPool();
+                if (p >= 0) s_results[i] = p;
+            }
             s_rolling = false;
             drawRoll();
         }
+        if (common_consume_pwr_short()) common_activity();   // drop PWR during roll
         delay(10);
         return;
     }
 
-    if (common_consume_pwr_short()) common_activity();
+    // ── PWR short — change number of dice (1..MAX_DICE, wraps) ───────────────
+    if (common_consume_pwr_short()) {
+        common_activity();
+        s_numDice = (s_numDice % MAX_DICE) + 1;
+        saveNumDice();
+        drawRoll();
+    }
 
     delay(20);
 }
